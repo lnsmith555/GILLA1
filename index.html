@@ -1,0 +1,933 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Deep Hush VR</title>
+<meta name="claude:search" content="Deep Hush is a VR horror game where you move by pushing off floors and walls with your hands. Collect six crystals and a keycard in a dark base, then escape a creature that hunts by sound, including your voice. It also has a keyboard test mode.">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#152238;font-family:system-ui,sans-serif;color:#fff}
+#ui{position:fixed;left:16px;top:16px;max-width:340px;max-height:calc(100% - 64px);overflow:auto;background:#000a;padding:16px;border-radius:12px;font-size:14px;line-height:1.5}
+h1{margin:0 0 8px;font-size:22px}
+button{font:600 16px system-ui;padding:10px 16px;border:0;border-radius:8px;background:#ffc94d;color:#222;cursor:pointer;margin:6px 6px 0 0}
+button:disabled{opacity:.5;cursor:default}
+</style>
+</head>
+<body>
+<div id="ui">
+  <h1>Deep Hush</h1>
+  <div><b>Goal:</b> grab 6 crystals, take the keycard that appears, and reach the green exit. The Listener is blind. It hears your voice and hard hand slaps.</div>
+  <div><b>VR:</b> push off the floor and walls to move. Flick right stick to turn. Allow the microphone if asked.</div>
+  <div><b>Desktop test:</b> click the view, WASD to move, mouse to look, Space to jump, Shift to sneak, V to shout.</div>
+  <div><b>Friends:</b> one person hosts, the others type the code. Or just start to play alone.</div>
+  <input id="name" maxlength="10" placeholder="Your name" style="width:120px;padding:10px;font-size:16px"><br>
+  <button id="quick">Public lobby</button> <label><input type="checkbox" id="talk"> voice chat with strangers</label><br>
+  <button id="host">Host private room</button><input id="code" inputmode="numeric" maxlength="5" placeholder="Code" style="width:70px;padding:10px;font-size:16px"><button id="join">Join</button><br>
+  <label>Mode (host picks) <select id="mode" style="padding:8px"><option value="base">The Base</option><option value="monster">Be the Monster (2+ players)</option><option value="splash">Don't Splash</option></select></label><br>
+  <button id="vr" disabled>Checking for headset…</button>
+  <button id="flat">Play on desktop</button>
+  <div id="stat"></div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x8d8578);
+scene.fog = new THREE.Fog(0x8d8578, 12, 40);
+const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.05, 100);
+camera.position.y = 1.5;
+const rig = new THREE.Group();
+rig.add(camera);
+camera.add(new THREE.PointLight(0xfff0d0, 3, 9));
+rig.position.set(0, 0, 12);
+scene.add(rig);
+scene.add(new THREE.HemisphereLight(0xfff4e4, 0x6e6254, 2.0));
+const sun = new THREE.DirectionalLight(0x99aaff, 0.3);
+sun.position.set(8, 15, 5);
+scene.add(sun);
+
+// ---------- World: every solid is an axis-aligned box ----------
+const boxes = [];
+function solid(x, y, z, w, h, d, color) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshLambertMaterial({color}));
+  m.position.set(x, y, z);
+  scene.add(m);
+  boxes.push(new THREE.Box3().setFromCenterAndSize(m.position, new THREE.Vector3(w, h, d)));
+}
+solid(0, -0.5, 0, 30, 1, 30, 0xb7a98f);
+solid(0, 5.5, 0, 30, 1, 30, 0x8f8a80);
+for (const s of [-1, 1]) {
+  solid(s*15.5, 2.5, 0, 1, 5, 32, 0xd8d2c4);
+  solid(0, 2.5, s*15.5, 30, 5, 1, 0xd8d2c4);
+}
+for (const [x, z, w, d] of [[-8,6,10,0.6],[8,6,8,0.6],[0,-1,8,0.6],[-9,-7,0.6,8],[9,-5,0.6,10],[2,-9,6,0.6]])
+  solid(x, 1.6, z, w, 3.2, d, 0xcfc8ba);
+for (const x of [-5, 5]) for (const z of [-11, 2, 11]) solid(x, 2.5, z, 1, 5, 1, 0x8a5a3a);
+for (const [x, z, h] of [[-12,11,1],[-11,10,2],[12,-12,1.2],[3,3,0.8],[-3,-6,1.4],[12,10,1]])
+  solid(x, h/2, z, 1.3, h, 1.3, 0x9c6b35);
+
+// loot, keycard and exit
+function item(color, x, y, z, geo) {
+  const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({color}));
+  m.position.set(x, y, z); scene.add(m); return m;
+}
+const gems = [[-12,0.6,-12],[12,0.6,-9],[-12,2.6,10],[0,0.6,-13],[12,1.8,10],[-3,2,-6]]
+  .map(p => item(0x5ce1ff, ...p, new THREE.OctahedronGeometry(0.22)));
+const card = item(0xffd23f, 0, 0.8, -4, new THREE.BoxGeometry(0.3, 0.2, 0.04));
+const exit = item(0x7a1f1f, 0, 1.3, 14.9, new THREE.BoxGeometry(2.4, 2.6, 0.15));
+
+// Push a sphere out of all boxes. Returns the last surface normal, or null.
+const tmp = new THREE.Vector3();
+function pushOut(p, r) {
+  let normal = null;
+  for (const b of boxes) {
+    b.clampPoint(p, tmp);
+    const d = p.distanceTo(tmp);
+    if (d >= r) continue;
+    const n = new THREE.Vector3();
+    if (d > 1e-6) {
+      n.subVectors(p, tmp).divideScalar(d);
+      p.addScaledVector(n, r - d);
+    } else { // centre inside the box: leave by the nearest face
+      let best = Infinity, axis = 'y', sign = 1;
+      for (const a of ['x','y','z']) {
+        if (p[a] - b.min[a] < best) { best = p[a] - b.min[a]; axis = a; sign = -1; }
+        if (b.max[a] - p[a] < best) { best = b.max[a] - p[a]; axis = a; sign = 1; }
+      }
+      p[axis] = (sign > 0 ? b.max[axis] + r : b.min[axis] - r);
+      n[axis] = sign;
+    }
+    normal = n;
+  }
+  return normal;
+}
+
+// ---------- Holiday decoration (no collision) ----------
+function deco(geo, color, x, y, z) {
+  const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({color}));
+  m.position.set(x, y, z); scene.add(m); return m;
+}
+const lampGeo = new THREE.CylinderGeometry(0.9, 0.9, 0.12, 8);
+for (const x of [-10, 0, 10]) for (const z of [-10, 0, 10]) deco(lampGeo, 0xfffbe8, x, 4.9, z);
+const bulb = new THREE.SphereGeometry(0.09, 6, 5), tints = [0xff4040, 0x35d06a, 0x3f8cff, 0xffd23f, 0xd45cff];
+for (let i = 0; i < 100; i++) {
+  const u = -14.5 + (i % 25)*1.2, y = 3.9 - Math.abs(Math.sin(i*1.3))*0.25, side = Math.floor(i/25);
+  deco(bulb, tints[i % 5], side < 2 ? u : (side === 2 ? -14.8 : 14.8), y, side < 2 ? (side ? 14.8 : -14.8) : u);
+}
+for (let i = 0; i < 25; i++) deco(new THREE.CircleGeometry(0.4 + Math.random(), 9), 0xeef2f5,
+  Math.random()*26 - 13, 0.005 + i*0.0002, Math.random()*26 - 13).rotation.x = -Math.PI/2;
+const flakes = new Float32Array(900).map((_, i) => i % 3 === 1 ? Math.random()*5 : Math.random()*28 - 14);
+const snowGeo = new THREE.BufferGeometry();
+snowGeo.setAttribute('position', new THREE.BufferAttribute(flakes, 3));
+scene.add(new THREE.Points(snowGeo, new THREE.PointsMaterial({color:0xffffff, size:0.04})));
+function snow(dt) {
+  for (let i = 1; i < flakes.length; i += 3) { flakes[i] -= 0.35*dt; if (flakes[i] < 0) flakes[i] = 5; }
+  snowGeo.attributes.position.needsUpdate = true;
+}
+
+// ---------- Fur, names, mining and shop ----------
+const FUR = [0x7a3fd0, 0x1fa88a, 0xd9772b, 0x2f6fe0, 0xd14a86, 0x6b9a2f];
+let fur = Math.floor(Math.random()*FUR.length), coins = 0, softPaws = false, goodPick = false;
+try { [coins, softPaws, goodPick] = JSON.parse(localStorage.getItem('deephush')) || [0, false, false]; } catch {}
+const save = () => { try { localStorage.setItem('deephush', JSON.stringify([coins, softPaws, goodPick])); } catch {} };
+const up = new THREE.Vector3(0, 1, 0);
+function makeArm(mat) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.055, 1, 8), mat);
+  scene.add(m); return m;
+}
+function stretch(arm, from, to) {
+  const d = to.clone().sub(from), len = d.length() || 0.001;
+  arm.position.copy(from).addScaledVector(d, 0.5);
+  arm.scale.set(1, len, 1);
+  arm.quaternion.setFromUnitVectors(up, d.divideScalar(len));
+}
+const shoulder = (head, yaw, side) => head.clone().add(new THREE.Vector3(side*0.2, -0.3, 0.05).applyAxisAngle(up, yaw));
+
+function label(text, w, h, bg = '#1b241f') {
+  const c = document.createElement('canvas'); c.width = w*512; c.height = h*512;
+  const g = c.getContext('2d');
+  g.fillStyle = bg; g.fillRect(0, 0, c.width, c.height);
+  g.fillStyle = '#fff'; g.font = 'bold ' + c.height*0.42 + 'px monospace';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(text, c.width/2, c.height/2, c.width - 10);
+  return new THREE.CanvasTexture(c);
+}
+
+const pick = new THREE.Group(), pickTip = new THREE.Object3D();
+{
+  const wood = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.5), new THREE.MeshLambertMaterial({color:0x6b4423}));
+  wood.rotation.x = Math.PI/2; wood.position.z = -0.2;
+  const iron = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.05, 0.06), new THREE.MeshLambertMaterial({color:0xc8392e}));
+  iron.position.z = -0.45; pickTip.position.z = -0.45;
+  pick.add(wood, iron, pickTip);
+  scene.add(pick); pick.visible = false;
+}
+const goldGeo = new THREE.OctahedronGeometry(0.2);
+const veins = [[-14.8,1,-3],[14.8,1,4],[-6,1,-14.8],[7,1,14.6],[-14.8,1,8]].map(p => {
+  const g = new THREE.Group(); g.position.set(...p);
+  for (let i = 0; i < 6; i++) {
+    const m = new THREE.Mesh(goldGeo, new THREE.MeshLambertMaterial({color:0xffc21a, emissive:0x7a5200}));
+    m.position.set(Math.sin(i*2)*0.3, Math.cos(i*3)*0.3, Math.sin(i*5)*0.3); g.add(m);
+  }
+  scene.add(g);
+  return {g, hp:5, back:0};
+});
+const chips = [];
+function mine(v) {
+  v.hp--; coins += goodPick ? 10 : 5; save(); makeNoise(0.6);
+  for (let i = 0; i < 7; i++) {
+    const m = deco(new THREE.TetrahedronGeometry(0.06), 0xffd23f, v.g.position.x, v.g.position.y, v.g.position.z);
+    chips.push({m, v:new THREE.Vector3().randomDirection().multiplyScalar(2), life:0.6});
+  }
+  if (v.hp <= 0) { v.g.visible = false; v.back = 25; }
+}
+
+const shop = [
+  {x:-2.2, text:() => softPaws ? 'SOFT PAWS: OWNED' : 'SOFT PAWS 30', use() { if (!softPaws && coins >= 30) { coins -= 30; softPaws = true; } }},
+  {x:0, text:() => goodPick ? 'RUBY PICK: OWNED' : 'RUBY PICK 40', use() { if (!goodPick && coins >= 40) { coins -= 40; goodPick = true; } }},
+  {x:2.2, text:() => 'NEW FUR COLOR', use() { fur = (fur + 1) % FUR.length; }}
+];
+for (const b of shop) {
+  b.m = deco(new THREE.PlaneGeometry(1.8, 0.5), 0xffffff, b.x, 1.1, 14.75);
+  b.m.position.x += b.x > 0 ? 1.2 : b.x < 0 ? -1.2 : 0;
+  b.m.rotation.y = Math.PI;
+  b.wait = 0;
+}
+shop[1].m.position.set(-5.4, 1.1, 14.75); shop[0].m.position.set(-7.6, 1.1, 14.75); shop[2].m.position.set(-3.2, 1.1, 14.75);
+const drawShop = () => shop.forEach(b => { b.m.material.map = label(b.text(), 1, 0.28); b.m.material.needsUpdate = true; });
+drawShop();
+
+let clicked = false;
+addEventListener('mousedown', () => clicked = true);
+let pickReady = 0;
+const lastTip = new THREE.Vector3();
+function playStuff(dt) {
+  snow(dt);
+  const vr = renderer.xr.isPresenting, me = headWorld().clone();
+  // pickaxe in the right hand (held in view on desktop)
+  const right = hands.find(h => h.c.userData.source?.handedness === 'right' && h.mesh.visible);
+  pick.visible = vr ? !!right : flat;
+  if (vr && right) { pick.position.copy(right.pos); right.c.getWorldQuaternion(pick.quaternion); }
+  else { camera.getWorldQuaternion(pick.quaternion); pick.position.copy(me).add(new THREE.Vector3(0.25, -0.25, -0.3).applyQuaternion(pick.quaternion)); }
+  pick.updateMatrixWorld(true);
+  const tip = pickTip.getWorldPosition(new THREE.Vector3());
+  const speed = tip.distanceTo(lastTip)/dt; lastTip.copy(tip);
+  pickReady -= dt;
+  for (const v of veins) {
+    if (!v.g.visible) { if ((v.back -= dt) <= 0) { v.g.visible = true; v.hp = 5; } continue; }
+    const hit = vr ? right && tip.distanceTo(v.g.position) < 0.55 && speed > 1.2 : clicked && me.distanceTo(v.g.position) < 2.2;
+    if (hit && pickReady <= 0) { mine(v); pickReady = 0.35; if (right) pulse(right, 0.8); }
+  }
+  for (const b of shop) {
+    b.wait -= dt;
+    const touched = hands.some(h => h.mesh.visible && h.pos.distanceTo(b.m.position) < 0.45) || (!vr && clicked && me.distanceTo(b.m.position) < 2);
+    if (touched && b.wait <= 0) { b.use(); save(); drawShop(); b.wait = 1.5; }
+  }
+  clicked = false;
+  for (let i = chips.length - 1; i >= 0; i--) {
+    const c = chips[i];
+    c.v.y -= 9*dt; c.m.position.addScaledVector(c.v, dt);
+    if ((c.life -= dt) <= 0) { scene.remove(c.m); chips.splice(i, 1); }
+  }
+  // your own furry hands and arms
+  const look = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).applyQuaternion(rig.quaternion);
+  const yaw = Math.atan2(-look.x, -look.z);
+  hands.forEach((h, i) => {
+    h.arm ||= makeArm(h.mesh.material);
+    h.arm.visible = h.mesh.visible;
+    h.mesh.material.color.set(FUR[fur]);
+    if (h.arm.visible) stretch(h.arm, shoulder(me, yaw, h.c.userData.source?.handedness === 'left' ? -1 : 1), h.pos);
+  });
+}
+
+// ---------- The Listener: an original blind stalker ----------
+const monster = new THREE.Group();
+{
+  const dark = new THREE.MeshLambertMaterial({color:0x15101c});
+  const glow = new THREE.MeshBasicMaterial({color:0xff2b4e});
+  const add = (geo, mat, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); monster.add(m); return m; };
+  add(new THREE.ConeGeometry(0.55, 2.2, 7), dark, 0, 0.7, 0);
+  add(new THREE.SphereGeometry(0.35, 10, 8), dark, 0, 1.9, 0);
+  for (const s of [-1, 1]) {
+    add(new THREE.TorusGeometry(0.28, 0.07, 6, 14), dark, s*0.48, 2.05, 0).rotation.y = s*0.5; // huge ears
+    add(new THREE.CylinderGeometry(0.06, 0.02, 1.8), dark, s*0.6, 0.8, 0.1).rotation.z = s*0.25;
+  }
+  for (let i = -3; i <= 3; i++) add(new THREE.ConeGeometry(0.03, 0.13, 4), glow, i*0.06, 1.77 + Math.abs(i)*0.02, 0.33).rotation.x = Math.PI;
+}
+scene.add(monster);
+
+// ---------- Hands ----------
+const R = 0.09;
+const controllers = [0, 1].map(i => renderer.xr.getControllerGrip(i));
+controllers.forEach((c, i) => {
+  rig.add(c);
+  c.userData.tracked = false;
+  const ctl = renderer.xr.getController(i);
+  rig.add(ctl);
+  ctl.addEventListener('connected', e => { c.userData.tracked = true; c.userData.source = e.data; });
+  ctl.addEventListener('disconnected', () => { c.userData.tracked = false; });
+});
+const hands = controllers.map(c => {
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(R, 16, 12), new THREE.MeshLambertMaterial({color:0xffc94d}));
+  mesh.visible = false;
+  scene.add(mesh);
+  return {c, mesh, pos:new THREE.Vector3(), anchor:null, normal:null, ready:false};
+});
+function releaseHands() { for (const h of hands) { h.anchor = null; h.ready = false; } }
+
+// ---------- HUD and state ----------
+const canvas = document.createElement('canvas');
+canvas.width = 512; canvas.height = 96;
+const ctx = canvas.getContext('2d');
+const tex = new THREE.CanvasTexture(canvas);
+const hud = new THREE.Sprite(new THREE.SpriteMaterial({map:tex, depthTest:false, fog:false}));
+hud.scale.set(0.5, 0.094, 1);
+hud.position.set(0, 0.22, -0.8);
+hud.renderOrder = 10;
+camera.add(hud);
+let msg = '';
+function hudText(t) {
+  if (t === msg) return;
+  msg = t;
+  ctx.clearRect(0, 0, 512, 96);
+  ctx.fillStyle = '#000a'; ctx.fillRect(0, 0, 512, 96);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 30px system-ui';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(t, 256, 48);
+  tex.needsUpdate = true;
+}
+
+let voice = null, noise = 0, mic = null, micData = null, audio = null;
+const makeNoise = n => { noise = Math.max(noise, n); };
+async function startAudio() {
+  try {
+    audio ||= new AudioContext();
+    audio.resume();
+    if (mic) return;
+    const stream = voice = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true}});
+    mic = audio.createAnalyser(); mic.fftSize = 512;
+    micData = new Float32Array(mic.fftSize);
+    audio.createMediaStreamSource(stream).connect(mic); // measured only, never recorded
+  } catch { stat.textContent = 'Microphone unavailable: it only hears your movement.'; }
+}
+function listenMic() {
+  if (!mic) return;
+  mic.getFloatTimeDomainData(micData);
+  const rms = Math.sqrt(micData.reduce((a, v) => a + v*v, 0)/micData.length);
+  if (rms > 0.04) makeNoise(Math.min(1, rms*8));
+}
+let beatTimer = 0;
+function heartbeat(dt, dist) {
+  beatTimer -= dt;
+  if (!audio || beatTimer > 0 || dist > 12) return;
+  beatTimer = 0.35 + dist*0.07;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.frequency.value = 55;
+  g.gain.setValueAtTime(0.5, audio.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.18);
+  o.connect(g).connect(audio.destination);
+  o.start(); o.stop(audio.currentTime + 0.2);
+}
+
+// ---------- Player physics ----------
+const vel = new THREE.Vector3();
+const amHunter = () => game === 'monster' && hunters.includes(isHost ? 'me' : peer.id);
+let history = [];
+const head = new THREE.Vector3();
+const headWorld = () => head.copy(camera.position).applyQuaternion(rig.quaternion).add(rig.position);
+
+function collideBody() {
+  const h = headWorld();
+  const points = [[h.clone(), 0.18], [h.clone().add(new THREE.Vector3(0, -0.55, 0)), 0.22]];
+  for (const [p, r] of points) {
+    const before = p.clone();
+    const n = pushOut(p, r);
+    if (!n) continue;
+    rig.position.add(p.sub(before));
+    const into = vel.dot(n);
+    if (into < 0) vel.addScaledVector(n, -into);
+    if (n.y > 0.7) { vel.x *= 0.85; vel.z *= 0.85; }
+  }
+}
+
+function moveVR(dt) {
+  vel.y -= 9.8*dt;
+  const touching = hands.some(h => h.anchor);
+  if (!touching) rig.position.addScaledVector(vel, dt);
+  rig.updateMatrixWorld(true);
+
+  const move = new THREE.Vector3();
+  let n = 0;
+  for (const h of hands) {
+    h.mesh.visible = h.c.userData.tracked;
+    if (!h.c.userData.tracked) { h.anchor = null; h.ready = false; continue; }
+    const target = h.c.getWorldPosition(new THREE.Vector3());
+    if (!h.ready) { h.pos.copy(target); h.ready = true; }
+    if (h.anchor) {
+      if (h.normal.y < 0.5) h.anchor.y -= 0.35*dt; // slide slowly down walls
+      const off = target.clone().sub(h.anchor);
+      if (off.dot(h.normal) > 0.03 || off.length() > 0.8 || !pushOut(h.anchor.clone(), R + 0.03)) h.anchor = null;
+    }
+    if (!h.anchor) {
+      const from = h.pos.clone();
+      const steps = Math.min(20, Math.ceil(from.distanceTo(target)/(R*0.7)) || 1);
+      for (let i = 1; i <= steps; i++) { // swept, so fast swings do not pass through
+        const p = from.clone().lerp(target, i/steps);
+        const normal = pushOut(p, R);
+        h.pos.copy(p);
+        if (normal) { const speed = from.distanceTo(target)/dt; if (speed > 2.2) makeNoise(Math.min(1, speed/5)*(softPaws ? 0.4 : 1)); h.anchor = p.clone(); h.normal = normal; pulse(h, 0.3); break; }
+      }
+    }
+    if (h.anchor) { h.pos.copy(h.anchor); move.add(h.anchor).sub(target); n++; }
+    h.mesh.position.copy(h.pos);
+  }
+  if (n) {
+    move.divideScalar(n);
+    rig.position.add(move);
+    history.push({d:move, dt});
+    if (history.length > 8) history.shift();
+    vel.set(0, 0, 0);
+  }
+  if (touching && !hands.some(h => h.anchor)) { // launch
+    const sum = new THREE.Vector3(); let t = 0;
+    for (const s of history) { sum.add(s.d); t += s.dt; }
+    if (t) vel.copy(sum.divideScalar(t)).multiplyScalar(amHunter() ? 1.4 : 1.15).clampLength(0, amHunter() ? 9 : 7.5);
+    history = [];
+  }
+  collideBody();
+}
+
+function pulse(h, strength) {
+  h.c.userData.source?.gamepad?.hapticActuators?.[0]?.pulse(strength, 40);
+}
+
+let turnReady = true;
+function snapTurn() {
+  const src = [...(renderer.xr.getSession()?.inputSources || [])].find(s => s.handedness === 'right');
+  const x = src?.gamepad?.axes[2] || 0;
+  if (Math.abs(x) < 0.3) turnReady = true;
+  if (turnReady && Math.abs(x) > 0.7) {
+    const before = headWorld().clone();
+    rig.rotation.y -= Math.sign(x)*Math.PI/6;
+    rig.position.add(before.sub(headWorld())); // rotate around your head
+    turnReady = false;
+    releaseHands();
+  }
+}
+
+const keys = {};
+addEventListener('keydown', e => keys[e.code] = true);
+addEventListener('keyup', e => keys[e.code] = false);
+let yaw = 0, pitch = 0, flat = false, grounded = false;
+addEventListener('mousemove', e => {
+  if (!document.pointerLockElement) return;
+  yaw -= e.movementX*0.0025;
+  pitch = Math.max(-1.4, Math.min(1.4, pitch - e.movementY*0.0025));
+});
+function moveFlat(dt) {
+  camera.rotation.set(pitch, yaw, 0, 'YXZ');
+  const f = (keys.KeyW?1:0) - (keys.KeyS?1:0), s = (keys.KeyD?1:0) - (keys.KeyA?1:0);
+  const len = Math.hypot(f, s) || 1;
+  const pace = keys.ShiftLeft ? 2 : amHunter() ? 6 : 4.5;
+  if ((f || s) && !keys.ShiftLeft) makeNoise(0.3);
+  vel.x = (-Math.sin(yaw)*f + Math.cos(yaw)*s)/len*pace;
+  vel.z = (-Math.cos(yaw)*f - Math.sin(yaw)*s)/len*pace;
+  if (keys.Space && grounded) vel.y = 6.5;
+  vel.y -= 12*dt;
+  rig.position.addScaledVector(vel, dt);
+  grounded = false;
+  const feet = headWorld().clone(); feet.y -= 1.2;
+  const before = feet.y;
+  const n = pushOut(feet, 0.3);
+  if (n) {
+    rig.position.y += feet.y - before;
+    rig.position.x += feet.x - headWorld().x;
+    rig.position.z += feet.z - headWorld().z;
+    if (n.y > 0.7) { grounded = true; vel.y = 0; }
+  }
+}
+
+// ---------- Don't Splash course (off to one side) ----------
+const COURSE = 60;
+solid(COURSE, -0.5, 12, 5, 1, 4, 0x8a5a3a);
+[[0,8.2],[1.6,5.6],[-0.4,3],[-2.2,0.6],[-0.6,-1.9],[1.5,-4],[0,-6.6],[-1.6,-9]].forEach(([x, z], i) =>
+  solid(COURSE + x, -0.5 + (i % 3)*0.2, z, 1.5, 1, 1.5, i % 2 ? 0x9c6b35 : 0x8b8f9c));
+solid(COURSE, -0.5, -12.5, 5, 1, 4, 0xe0b020);
+deco(new THREE.PlaneGeometry(36, 40), 0x2478b0, COURSE, -0.9, 0).rotation.x = -Math.PI/2;
+
+// ---------- Two more original monsters ----------
+function makeExtra(build) {
+  const g = new THREE.Group();
+  const add = (geo, color, x, y, z) => { const m = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({color})); m.position.set(x, y, z); g.add(m); return m; };
+  build(add); scene.add(g); return g;
+}
+const still = makeExtra(add => { // a porcelain figure that only moves when unwatched
+  add(new THREE.CylinderGeometry(0.18, 0.45, 1.7, 9), 0xe8e4da, 0, 0.85, 0);
+  add(new THREE.SphereGeometry(0.3, 12, 10), 0xf4f1ea, 0, 2, 0);
+  for (const s of [-1, 1]) add(new THREE.SphereGeometry(0.075), 0x050505, s*0.11, 2.05, 0.26);
+});
+const clank = makeExtra(add => { // a scrap hound that charges at loud bangs
+  add(new THREE.BoxGeometry(0.8, 0.6, 1.2), 0x7b6a55, 0, 0.75, 0);
+  add(new THREE.BoxGeometry(0.55, 0.45, 0.5), 0x5d5348, 0, 1.15, 0.7);
+  add(new THREE.BoxGeometry(0.4, 0.09, 0.05), 0xffa018, 0, 1.2, 0.97);
+  for (const x of [-0.3, 0.3]) for (const z of [-0.45, 0.45]) add(new THREE.CylinderGeometry(0.07, 0.05, 0.6), 0x35302a, x, 0.3, z);
+});
+const extras = [
+  {mesh:still, pos:new THREE.Vector3(12, 0.6, -12), goal:new THREE.Vector3(12, 0.6, -12), face:0},
+  {mesh:clank, pos:new THREE.Vector3(-12, 0.6, -12), goal:new THREE.Vector3(-12, 0.6, -12), face:0}
+];
+const HOMES = [[12,-12],[-12,-12]];
+let game = 'base', clockLeft = 90, hunters = [];
+const modeBox = document.getElementById('mode');
+const NAMES = {base:'THE BASE', monster:'BE THE MONSTER', splash:"DON'T SPLASH"};
+const spawn = () => game === 'splash' ? [COURSE + (Math.random() - 0.5)*2, 0, 12] : [(Math.random() - 0.5)*3, 0, 12];
+
+// signs you can touch to change mode (host only)
+const signs = [[5, 14.75, Math.PI], [COURSE, 13.8, Math.PI]].map(([x, z, ry]) => {
+  const m = deco(new THREE.PlaneGeometry(2, 0.5), 0xffffff, x, 1.1, z); m.rotation.y = ry; return m;
+});
+let signWait = 0;
+const drawSigns = () => signs.forEach(m => { m.material.map = label('MODE: ' + NAMES[game], 1, 0.25); m.material.needsUpdate = true; });
+drawSigns();
+
+function applyGame(next) { // runs for everyone when the mode changes
+  game = next; modeBox.value = next; drawSigns();
+  respawn(NAMES[next]);
+}
+function startGame(next) { // host only
+  hunters = []; clockLeft = 90; others.clear(); newRound(); applyGame(next);
+  for (const id of conns.keys()) tell(id, NAMES[next]);
+}
+modeBox.onchange = () => { if (isHost) startGame(modeBox.value); };
+
+const flash = new THREE.Sprite(new THREE.SpriteMaterial({color:0x050008, transparent:true, opacity:0, depthTest:false, fog:false}));
+flash.scale.set(3, 3, 1); flash.position.z = -0.4; flash.renderOrder = 9; camera.add(flash);
+function scare() {
+  flash.material.opacity = 1;
+  const p = headWorld().clone().add(new THREE.Vector3(0, -0.2, -0.8).applyQuaternion(camera.quaternion).applyQuaternion(rig.quaternion));
+  for (let i = 0; i < 40; i++) {
+    const m = deco(new THREE.TetrahedronGeometry(0.05), FUR[fur], p.x, p.y, p.z);
+    chips.push({m, v:new THREE.Vector3().randomDirection().multiplyScalar(2.5), life:1});
+  }
+}
+
+function moveExtras(dt) {
+  extras.forEach((e, i) => {
+    let speed = 0;
+    if (!grace && i === 0) {
+      let best = 1e9, seen = false;
+      for (const d of players.values()) {
+        const to = e.pos.clone().sub(V(d.head)).setY(0), dist = to.length();
+        if (dist < 20 && d.look && V(d.look).setY(0).normalize().dot(to.normalize()) > 0.55) seen = true;
+        if (dist < best) { best = dist; e.goal.set(d.head[0], 0.6, d.head[2]); }
+      }
+      speed = seen ? 0 : 2.2;
+    } else if (!grace) {
+      let loud = 0.55;
+      for (const d of players.values()) if (d.noise > loud) { loud = d.noise; e.goal.set(d.head[0], 0.6, d.head[2]); }
+      speed = 4.3;
+    }
+    const to = e.goal.clone().sub(e.pos).setY(0);
+    if (!speed || to.length() < 0.4) return;
+    to.normalize();
+    const before = e.pos.clone();
+    e.pos.addScaledVector(to, speed*dt); pushOut(e.pos, 0.55); e.pos.y = 0.6;
+    if (before.distanceTo(e.pos) < speed*dt*0.4) { e.pos.addScaledVector(new THREE.Vector3(-to.z, 0, to.x), speed*dt*(i ? -1 : 1)); pushOut(e.pos, 0.55); e.pos.y = 0.6; }
+    e.face = Math.atan2(to.x, to.z);
+  });
+}
+
+function beTheMonster(dt) {
+  if (players.size < 2) { hunters = []; clockLeft = 90; return; }
+  hunters = hunters.filter(id => players.has(id));
+  if (!hunters.length) {
+    const ids = [...players.keys()];
+    hunters = [ids[Math.floor(Math.random()*ids.length)]]; clockLeft = 90; grace = 8;
+    tell(hunters[0], 'YOU are the monster!');
+  }
+  if (grace) return;
+  clockLeft -= dt;
+  for (const [id, d] of players) {
+    if (hunters.includes(id)) continue;
+    const head = V(d.head);
+    const hit = hunters.some(h => { const m = players.get(h);
+      return head.distanceTo(V(m.head)) < 0.9 || m.hands.some(p => p && head.distanceTo(V(p)) < 0.55); });
+    if (hit) { hunters.push(id); tell(id, 'Caught! Now you hunt.'); }
+  }
+  const everyone = hunters.length >= players.size;
+  if (everyone || clockLeft <= 0) {
+    for (const id of players.keys()) tell(id, everyone ? 'Monsters win!' : 'Survivors win!');
+    hunters = []; others.clear(); clockLeft = 90; grace = 8;
+  }
+}
+
+// ---------- Monster, rules and multiplayer ----------
+// The host runs the monster and the loot. Everyone else sends position and noise.
+const spots = [[-12,-12],[12,-12],[12,3],[-12,3],[0,-6],[0,9],[-7,-3],[7,-12]];
+const mpos = new THREE.Vector3(0, 0.6, -12), goal = new THREE.Vector3();
+let mode = 'patrol', stuck = 0, hasCard = false, grace = 6, banner = '', bannerTime = 0, facing = 0;
+const taken = gems.map(() => false);
+let peer = null, isHost = true, hostConn = null, room = '', sendTimer = 0;
+const conns = new Map(), others = new Map(), players = new Map(), avatars = new Map(), voices = new Map();
+const V = a => new THREE.Vector3(...a);
+const newSpot = () => { const [x, z] = spots[Math.floor(Math.random()*spots.length)]; goal.set(x, 0.6, z); };
+newSpot();
+
+function respawn(text) {
+  banner = text; bannerTime = 4;
+  if (/got you|Caught/.test(text)) scare();
+  rig.position.set(...spawn()); vel.set(0, 0, 0); history = []; releaseHands();
+}
+function tell(id, text) { // send one player back to the start
+  if (id === 'me') respawn(text); else conns.get(id)?.send({type:'respawn', text});
+}
+function newRound() {
+  taken.fill(false); hasCard = false; grace = 6; mode = 'patrol';
+  mpos.set(0, 0.6, -12); newSpot();
+  extras.forEach((e, i) => { e.pos.set(HOMES[i][0], 0.6, HOMES[i][1]); e.goal.copy(e.pos); });
+}
+function myData() {
+  return {
+    head: headWorld().toArray(),
+    hands: hands.map(h => h.mesh.visible ? h.pos.toArray() : null),
+    vr: renderer.xr.isPresenting, noise, fur, look: camera.getWorldDirection(new THREE.Vector3()).toArray(), name: document.getElementById('name').value.trim() || 'PLAYER'
+  };
+}
+
+function hostStep(dt) {
+  players.clear();
+  players.set('me', myData());
+  for (const [id, d] of others) if (performance.now() - d.at < 4000) players.set(id, d); else others.delete(id); // gone quiet
+  grace = Math.max(0, grace - dt);
+  if (!grace) {
+    let loudest = 0;
+    for (const d of players.values()) {
+      const dist = Math.hypot(d.head[0] - mpos.x, d.head[2] - mpos.z);
+      const level = d.noise - dist/30;
+      if (d.noise > 0.25 && level > loudest) { loudest = level; goal.set(d.head[0], 0.6, d.head[2]); mode = 'hunt'; }
+    }
+  }
+  for (const d of others.values()) d.noise = Math.max(0, d.noise - dt*2);
+  if (game === 'monster') return beTheMonster(dt);
+  if (game === 'splash') {
+    if ([...players.values()].some(d => Math.abs(d.head[0] - COURSE) < 2.5 && d.head[2] < -11 && d.head[1] > 0)) {
+      for (const pid of players.keys()) tell(pid, 'You made it!');
+      others.clear();
+    }
+    return;
+  }
+  moveExtras(dt);
+
+  const to = goal.clone().sub(mpos).setY(0);
+  if (to.length() < 0.5) { mode = 'patrol'; newSpot(); }
+  else if (!grace) {
+    to.normalize();
+    const step = (mode === 'hunt' ? 3.2 : 1.4)*dt;
+    const before = mpos.clone();
+    mpos.addScaledVector(to, step);
+    pushOut(mpos, 0.55); mpos.y = 0.6;
+    stuck = before.distanceTo(mpos) < step*0.4 ? stuck + dt : Math.max(0, stuck - dt);
+    if (stuck > 0.3) { // walk around the obstacle
+      mpos.addScaledVector(new THREE.Vector3(-to.z, 0, to.x), step*(Math.floor(stuck/3) % 2 ? -1 : 1));
+      pushOut(mpos, 0.55); mpos.y = 0.6;
+      if (stuck > 6) { stuck = 0; mode = 'patrol'; newSpot(); }
+    }
+    facing = Math.atan2(to.x, to.z);
+  }
+
+  for (const [id, d] of players) {
+    const head = V(d.head);
+    if (!grace && head.y < 3 && [mpos, ...extras.map(e => e.pos)].some(p => Math.hypot(head.x - p.x, head.z - p.z) < 0.8)) {
+      tell(id, 'It got you!');
+      if (id !== 'me') others.delete(id); // wait for their new position
+      mode = 'patrol'; newSpot(); grace = 3;
+      continue;
+    }
+    const reach = m => head.distanceTo(m.position) < 0.9 ||
+      d.hands.some(h => h && V(h).distanceTo(m.position) < 0.4) ||
+      (!d.vr && Math.hypot(head.x - m.position.x, head.z - m.position.z) < 0.9);
+    gems.forEach((g, i) => { if (!taken[i] && reach(g)) taken[i] = true; });
+    if (taken.every(Boolean) && !hasCard && reach(card)) hasCard = true;
+    if (hasCard && Math.hypot(head.x, head.z - 14.6) < 1.5) {
+      for (const pid of players.keys()) tell(pid, 'You escaped!');
+      others.clear(); newRound();
+      break;
+    }
+  }
+}
+
+function avatar(id) {
+  let a = avatars.get(id);
+  if (a) return a;
+  const mat = new THREE.MeshLambertMaterial({color:FUR[0]});
+  const make = geo => { const m = new THREE.Mesh(geo, mat); scene.add(m); return m; };
+  const head = make(new THREE.SphereGeometry(0.22, 16, 12));
+  for (const side of [-1, 1]) {
+    const ear = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.3, 8), mat);
+    ear.position.set(side*0.12, 0.28, 0); ear.rotation.z = -side*0.3; head.add(ear);
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.05), new THREE.MeshBasicMaterial({color:0x111111}));
+    eye.position.set(side*0.08, 0.04, -0.2); head.add(eye);
+  }
+  const tag = new THREE.Sprite(new THREE.SpriteMaterial());
+  tag.scale.set(0.55, 0.14, 1); tag.position.y = 0.58; head.add(tag);
+  const body = make(new THREE.CapsuleGeometry(0.18, 0.25, 4, 10));
+  a = {head, body, tag, mat, name:null, hands:[0, 1].map(() => make(new THREE.SphereGeometry(R, 12, 8))), arms:[0, 1].map(() => makeArm(mat))};
+  avatars.set(id, a);
+  return a;
+}
+function removeAvatar(id) {
+  const a = avatars.get(id);
+  if (a) { scene.remove(a.head, a.body, ...a.hands, ...a.arms); avatars.delete(id); }
+}
+function showPlayers(list, me) {
+  const seen = new Set();
+  for (const [id, d] of list) {
+    if (id === me) continue;
+    seen.add(id);
+    const a = avatar(id);
+    const look = V(d.head);
+    const move = look.clone().sub(a.head.position);
+    if (Math.hypot(move.x, move.z) > 0.03) a.head.rotation.y = Math.atan2(-move.x, -move.z);
+    a.head.position.copy(look);
+    const name = String(d.name || 'PLAYER').slice(0, 10).toUpperCase();
+    if (a.name !== name) { a.name = name; a.tag.material.map = label(name, 1, 0.25); a.tag.material.needsUpdate = true; }
+    a.mat.color.set(FUR[d.fur] ?? FUR[0]);
+    a.body.position.copy(look).y -= 0.45;
+    a.hands.forEach((m, i) => {
+      m.visible = a.arms[i].visible = !!d.hands[i];
+      if (!d.hands[i]) return;
+      m.position.fromArray(d.hands[i]);
+      stretch(a.arms[i], shoulder(look, a.head.rotation.y, i ? 1 : -1), m.position);
+    });
+    const v = voices.get(id);
+    if (v) v.volume = Math.max(0.05, Math.min(1, 1.2 - headWorld().distanceTo(look)/18));
+  }
+  for (const id of [...avatars.keys()]) if (!seen.has(id)) removeAvatar(id);
+}
+
+let lastList = [];
+function rules(dt) {
+  listenMic();
+  if (keys.KeyV) makeNoise(1);
+  if (isHost) hostStep(dt);
+  sendTimer -= dt;
+  if (sendTimer <= 0) {
+    sendTimer = 1/20;
+    if (isHost) {
+      const msgOut = {type:'state', game, hunters:hunters.map(h => h === 'me' ? PREFIX + room : h), clockLeft, x:extras.map(e => [e.pos.x, e.pos.z, e.face]), players:[...players], taken, hasCard, mode, m:[mpos.x, mpos.z, facing]};
+      for (const c of conns.values()) if (c.open) c.send(msgOut);
+    } else if (hostConn?.open) hostConn.send({type:'me', ...myData()});
+    noise = 0;
+  } else if (isHost) noise = Math.max(0, noise - dt*2);
+  showPlayers(isHost ? [...players] : lastList, isHost ? 'me' : peer.id);
+
+  bannerTime = Math.max(0, bannerTime - dt);
+  monster.position.set(mpos.x, 0, mpos.z);
+  monster.rotation.y = facing;
+  const h = headWorld();
+  const base = game === 'base';
+  monster.visible = base;
+  extras.forEach(e => { e.mesh.visible = base; e.mesh.position.set(e.pos.x, 0, e.pos.z); e.mesh.rotation.y = e.face; });
+  if (base) heartbeat(dt, Math.min(...[mpos, ...extras.map(e => e.pos)].map(p => Math.hypot(h.x - p.x, h.z - p.z))));
+  flash.material.opacity = Math.max(0, flash.material.opacity - dt*0.8);
+  if (game === 'splash' && rig.position.y < -0.8) respawn('SPLASH!');
+  // hunters are drawn huge and red
+  const mine = isHost ? (room ? PREFIX + room : 'me') : peer.id;
+  const isHunter = id => game === 'monster' && (isHost ? hunters.includes(id) : hunters.includes(id));
+  for (const [id, a] of avatars) {
+    a.head.scale.setScalar(isHunter(id) ? 1.6 : 1);
+    a.body.scale.setScalar(isHunter(id) ? 1.6 : 1);
+    if (isHunter(id)) a.mat.color.set(0x8a0f1f);
+  }
+  signWait -= dt;
+  if (isHost && signWait <= 0 && signs.some(m => hands.some(k => k.mesh.visible && k.pos.distanceTo(m.position) < 0.45) || (!renderer.xr.isPresenting && keys.KeyM && h.distanceTo(m.position) < 3))) {
+    signWait = 2; startGame({base:'monster', monster:'splash', splash:'base'}[game]);
+  }
+  gems.forEach((g, i) => { g.visible = !taken[i]; g.rotation.y += dt*2; });
+  card.visible = taken.every(Boolean) && !hasCard;
+  exit.material.color.set(hasCard ? 0x35ff7a : 0x7a1f1f);
+  const iHunt = hunters.includes(isHost ? 'me' : mine);
+  hudText(bannerTime ? banner : game === 'splash' ? 'Reach the gold dock. Stay dry!' :
+    game === 'monster' ? (!hunters.length ? `Waiting for friends | Room ${room || '-'}` : `${iHunt ? 'HUNT THEM' : 'HIDE'}  ${Math.ceil(clockLeft)}s`) : mode === 'hunt' ? 'IT HEARD SOMEONE' :
+    hasCard ? 'Get to the green exit' : card.visible ? 'Grab the keycard' :
+    `Crystals ${taken.filter(Boolean).length}/${gems.length}` + (room ? `  |  Room ${room}` : '') + `  |  $${coins}`);
+}
+
+// ---------- Voice chat ----------
+let publicRoom = false;
+const voiceAllowed = () => !publicRoom || document.getElementById('talk').checked;
+function myStream() { // silent stream if there is no microphone or voice is off
+  if (voice && voiceAllowed()) return voice;
+  audio ||= new AudioContext();
+  return audio.createMediaStreamDestination().stream;
+}
+function hear(call) {
+  call.on('stream', stream => {
+    const el = voices.get(call.peer) || new Audio();
+    el.srcObject = stream; el.muted = !voiceAllowed(); el.play().catch(() => {});
+    voices.set(call.peer, el);
+  });
+}
+function forget(id) {
+  conns.delete(id); others.delete(id); removeAvatar(id);
+  voices.get(id)?.pause(); voices.delete(id);
+}
+
+// ---------- Rooms ----------
+const hostBtn = document.getElementById('host'), joinBtn = document.getElementById('join'), codeBox = document.getElementById('code');
+const PREFIX = 'deephush-v1-';
+const say = t => { document.getElementById('stat').textContent = t; };
+const quickBtn = document.getElementById('quick'), talkBox = document.getElementById('talk');
+function lock(on) { hostBtn.disabled = joinBtn.disabled = codeBox.disabled = quickBtn.disabled = talkBox.disabled = on; }
+function fail(text) {
+  peer?.destroy(); peer = null; hostConn = null; isHost = true; room = '';
+  [...avatars.keys()].forEach(forget); lock(false);
+  say(text); banner = text; bannerTime = 6; newRound();
+}
+function makePeer(id) {
+  const p = new window.Peer(id, window.PEER_OPTS);
+  p.on('call', call => { call.answer(myStream()); hear(call); });
+  p.on('error', () => {}); // setup errors are handled by tryHost and tryJoin
+  return p;
+}
+function serve() { // wire up the room we host
+  peer.on('connection', c => {
+    c.on('open', () => {
+      if (conns.size >= 5) { c.send({type:'full'}); return setTimeout(() => c.close(), 500); }
+      c.send({type:'peers', ids:[peer.id, ...conns.keys()]});
+      conns.set(c.peer, c);
+    });
+    c.on('data', d => { if (d.type === 'me' && conns.has(c.peer)) others.set(c.peer, {...d, at:performance.now()}); });
+    c.on('close', () => forget(c.peer));
+  });
+}
+// Each of these resolves to 'ok' or to the reason it failed.
+function tryHost(code) {
+  return new Promise(done => {
+    try { peer = makePeer(PREFIX + code); } catch { return done('unsupported'); }
+    peer.once('error', e => done(e.type));
+    peer.once('open', () => { room = code; isHost = true; serve(); done('ok'); });
+  });
+}
+function tryJoin(code) {
+  return new Promise(done => {
+    try { peer = makePeer(); } catch { return done('unsupported'); }
+    let joined = false;
+    const timer = setTimeout(() => done('timeout'), 10000);
+    const end = why => { clearTimeout(timer); done(why); };
+    peer.once('error', e => end(e.type));
+    peer.once('open', () => {
+      const link = peer.connect(PREFIX + code);
+      link.on('close', () => { if (joined && hostConn === link) fail('The host left the room.'); });
+      link.on('data', d => {
+        if (d.type === 'full') return end('full');
+        if (d.type === 'peers') {
+          joined = true; isHost = false; hostConn = link; room = code;
+          d.ids.forEach(id => hear(peer.call(id, myStream())));
+          end('ok');
+        }
+        if (!joined) return;
+        if (d.type === 'respawn') respawn(d.text);
+        if (d.type === 'state') onState(d, code);
+      });
+    });
+  });
+}
+function onState(d, code) {
+  if (d.game !== game) applyGame(d.game);
+  hunters = d.hunters; clockLeft = d.clockLeft;
+  d.x.forEach(([x, z, f], i) => { extras[i].pos.set(x, 0.6, z); extras[i].face = f; });
+  lastList = d.players.map(([id, p]) => [id === 'me' ? PREFIX + code : id, p]);
+  for (const id of [...voices.keys()]) if (!lastList.some(([p]) => p === id)) forget(id);
+  d.taken.forEach((t, i) => taken[i] = t);
+  hasCard = d.hasCard; mode = d.mode; mpos.set(d.m[0], 0.6, d.m[1]); facing = d.m[2];
+}
+function drop() { const p = peer; peer = null; hostConn = null; isHost = true; room = ''; p?.destroy(); }
+const why = e => e === 'peer-unavailable' ? 'No room with that code.' : e === 'full' ? 'That room is full.' :
+  e === 'unsupported' ? 'Multiplayer is not available here.' : 'Connection failed: ' + e;
+async function begin(isPublic) {
+  lock(true); say('Connecting…'); publicRoom = isPublic;
+  micAsked = true; await startAudio();
+}
+hostBtn.onclick = async () => {
+  await begin(false);
+  const code = String(1000 + Math.floor(Math.random()*9000));
+  const r = await tryHost(code);
+  if (r !== 'ok') return fail(why(r));
+  say('Room code: ' + code + '. Now press Start or Play.');
+};
+joinBtn.onclick = async () => {
+  const code = codeBox.value.trim();
+  if (!code) return say('Type the room code first.');
+  await begin(false);
+  const r = await tryJoin(code);
+  if (r !== 'ok') return fail(why(r));
+  say('Joined room ' + code + '. Now press Start or Play.');
+};
+quickBtn.onclick = async () => { // join the first open public room, or open one
+  await begin(true);
+  for (let n = 1; n <= 8; n++) {
+    let r = await tryJoin('pub' + n);
+    if (r === 'peer-unavailable') {
+      drop(); r = await tryHost('pub' + n);
+      if (r === 'unavailable-id') { drop(); r = await tryJoin('pub' + n); } // someone beat us to it
+    }
+    if (r === 'ok') return say('In public lobby ' + n + '. Now press Start or Play.');
+    drop();
+    if (r !== 'full' && r !== 'timeout') return fail(why(r));
+  }
+  fail('All public lobbies are busy. Try again soon.');
+};
+
+// ---------- Loop and start ----------
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 1/30);
+  if (renderer.xr.isPresenting) { snapTurn(); moveVR(dt); }
+  else if (flat) moveFlat(dt);
+  if (renderer.xr.isPresenting || flat) { rules(dt); playStuff(dt); }
+  if (rig.position.y < -10) respawn(game === 'splash' ? 'SPLASH!' : 'Back to the start');
+  renderer.render(scene, camera);
+});
+
+let micAsked = false;
+const ui = document.getElementById('ui'), vrBtn = document.getElementById('vr'), stat = document.getElementById('stat');
+const ok = navigator.xr && await navigator.xr.isSessionSupported('immersive-vr').catch(() => false);
+vrBtn.textContent = ok ? 'Set up microphone' : 'No VR headset found';
+vrBtn.disabled = !ok;
+vrBtn.onclick = async () => {
+  if (!micAsked) { // ask for the mic first, so the prompt cannot block entering VR
+    micAsked = true; vrBtn.disabled = true;
+    await startAudio();
+    vrBtn.disabled = false; vrBtn.textContent = 'Start: enter VR';
+    return;
+  }
+  try {
+    const session = await navigator.xr.requestSession('immersive-vr', {optionalFeatures:['local-floor']});
+    startAudio(); flat = false; camera.rotation.set(0, 0, 0); releaseHands(); vel.set(0, 0, 0);
+    session.addEventListener('end', () => { ui.hidden = false; camera.position.set(0, 1.5, 0); releaseHands(); });
+    await renderer.xr.setSession(session);
+    ui.hidden = true;
+  } catch (e) { stat.textContent = 'Could not start VR here: ' + e.message; }
+};
+document.getElementById('flat').onclick = () => {
+  startAudio(); flat = true; ui.hidden = true;
+  renderer.domElement.requestPointerLock?.();
+};
+renderer.domElement.onclick = () => { if (flat) renderer.domElement.requestPointerLock?.(); };
+addEventListener('keydown', e => { if (e.code === 'Escape') ui.hidden = false; });
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  if (!renderer.xr.isPresenting) renderer.setSize(innerWidth, innerHeight);
+});
+window.__game = {rig, hands, vel, mpos, gems, taken, others, avatars, voices};
+</script>
+</body>
+</html>
